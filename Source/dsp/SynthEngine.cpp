@@ -28,14 +28,17 @@ int SynthEngine::getNumActiveVoices() const noexcept
     return n;
 }
 
-void SynthEngine::process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, const EngineParams& p)
+void SynthEngine::process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, int start, int num, const EngineParams& p)
 {
-    const int numSamples = buffer.getNumSamples();
-    int position = 0;
+    const int end = start + num;
+    const int lastSample = buffer.getNumSamples() - 1;
+    int position = start;
 
     for (const auto metadata : midi)
     {
-        const int eventPos = juce::jlimit (0, numSamples, metadata.samplePosition);
+        const int eventPos = juce::jlimit (0, lastSample, metadata.samplePosition);
+        if (eventPos < start || eventPos >= end)
+            continue;
         if (eventPos > position)
         {
             renderVoices (buffer, position, eventPos - position, p);
@@ -44,11 +47,11 @@ void SynthEngine::process (juce::AudioBuffer<float>& buffer, const juce::MidiBuf
         handleMidi (metadata.getMessage(), p);
     }
 
-    if (position < numSamples)
-        renderVoices (buffer, position, numSamples - position, p);
+    if (position < end)
+        renderVoices (buffer, position, end - position, p);
 
     // Free-running LFO phases (used when an LFO is in "Free" mode).
-    const double seconds = numSamples / sampleRate;
+    const double seconds = num / sampleRate;
     for (int i = 0; i < Params::numLfos; ++i)
     {
         const auto& ls = p.lfo[i];
@@ -57,7 +60,28 @@ void SynthEngine::process (juce::AudioBuffer<float>& buffer, const juce::MidiBuf
         global.freeLfoPhase[i] -= std::floor (global.freeLfoPhase[i]);
     }
 
-    buffer.applyGain (0.5f);   // headroom; master volume is applied after the effects
+    buffer.applyGain (start, num, 0.5f);   // headroom; master volume is applied after the effects
+}
+
+bool SynthEngine::getGlobalSources (float* out, const EngineParams& p) noexcept
+{
+    const Voice* newest = nullptr;
+    for (const auto& v : voices)
+        if (v.isActive() && (newest == nullptr || v.getAge() > newest->getAge()))
+            newest = &v;
+
+    constexpr int n = (int) Params::ModSource::count;
+    if (newest != nullptr)
+        std::copy (newest->getSources(), newest->getSources() + n, lastSources);
+
+    // Controllers and macros don't need a voice.
+    lastSources[(int) Params::ModSource::modWheel] = global.modWheel;
+    lastSources[(int) Params::ModSource::aftertouch] = global.aftertouch;
+    for (int m = 0; m < Params::numMacros; ++m)
+        lastSources[(int) Params::ModSource::macro1 + m] = p.macros[m];
+
+    std::copy (lastSources, lastSources + n, out);
+    return newest != nullptr;
 }
 
 void SynthEngine::renderVoices (juce::AudioBuffer<float>& buffer, int start, int num, const EngineParams& p)

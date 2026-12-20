@@ -36,7 +36,8 @@ target_sources(ImPoor PRIVATE
     Source/dsp/SynthEngine.cpp
     Source/dsp/Effects.cpp
     Source/gui/ImPoorLookAndFeel.cpp
-    Source/gui/Panels.cpp)
+    Source/gui/Panels.cpp
+    Source/gui/ModLinks.cpp)
 
 target_include_directories(ImPoor PRIVATE Source)
 

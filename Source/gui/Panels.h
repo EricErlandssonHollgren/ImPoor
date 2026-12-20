@@ -3,6 +3,8 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "ImPoorLookAndFeel.h"
+#include "ModLinks.h"
+#include "ModulationDisplay.h"
 #include "Parameters.h"
 #include "dsp/Wavetables.h"
 
@@ -11,7 +13,11 @@ using APVTS = juce::AudioProcessorValueTreeState;
 // ---- Basic controls --------------------------------------------------------------
 
 // Rotary knob with a name underneath that turns into the value while you touch it.
-class Knob : public juce::Component
+// Knobs that can be modulated accept a dragged LFO, envelope or macro, and then show a
+// coloured ring for the modulation depth (drag the ring to change it, right-click for options).
+class Knob : public juce::Component,
+             public juce::DragAndDropTarget,
+             private juce::Timer
 {
 public:
     Knob (APVTS& state, const juce::String& paramID, const juce::String& label, juce::Colour colour = Colours_::accent);
@@ -19,17 +25,58 @@ public:
     void resized() override;
     void mouseEnter (const juce::MouseEvent&) override  { hovering = true; updateLabel(); }
     void mouseExit (const juce::MouseEvent&) override   { hovering = false; updateLabel(); }
+    void mouseDown (const juce::MouseEvent&) override;
+
+    // Shows a drag handle that makes this knob's value a modulation source (used by the macros).
+    void setModSource (int source);
+
+    bool isInterestedInDragSource (const SourceDetails&) override;
+    void itemDragEnter (const SourceDetails&) override;
+    void itemDragExit (const SourceDetails&) override;
+    void itemDropped (const SourceDetails&) override;
+
+    Params::ModDest getModDest() const noexcept { return dest; }
 
     juce::Slider slider;
 
 private:
-    void updateLabel();
+    // Transparent layer over the slider that draws the modulation ring and lets you drag it.
+    struct Ring : public juce::Component, public juce::SettableTooltipClient
+    {
+        explicit Ring (Knob& k) : owner (k) {}
+        void paint (juce::Graphics&) override;
+        bool hitTest (int x, int y) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        void mouseDoubleClick (const juce::MouseEvent&) override;
+        Knob& owner;
+        float startAmount = 0.0f;
+        int editingSlot = -1;
+    };
 
+    void updateLabel();
+    void timerCallback() override;
+    void refreshLinks();
+    const ModLinks::Link* selectedLink() const;
+    void showModMenu();
+
+    APVTS& state;
     juce::Label label;
     juce::String name;
     juce::RangedAudioParameter* param = nullptr;
     bool hovering = false;
     std::unique_ptr<APVTS::SliderAttachment> attachment;
+
+    Params::ModDest dest = Params::ModDest::none;
+    std::unique_ptr<ModLinks::Matrix> matrix;
+    ModulationDisplay* display = nullptr;
+    std::vector<ModLinks::Link> links;
+    int selectedSlot = -1;
+    bool dropHighlight = false;
+    float lastOffset = 0.0f;
+    Ring ring { *this };
+    std::unique_ptr<ModHandle> handle;
 };
 
 class Choice : public juce::ComboBox
@@ -252,6 +299,8 @@ public:
 private:
     void timerCallback() override;
     juce::OwnedArray<FlowPanel> modules;
+    juce::Label sourcesLabel;
+    juce::OwnedArray<ModSourceTab> sourceChips;   // the LFOs etc. live on the OSC page, so offer them here too
     Knob* delayTime = nullptr;
     Choice* delayDivision = nullptr;
     std::atomic<float>* delaySync = nullptr;

@@ -89,12 +89,54 @@ juce::String modDestParamID (ModDest dest)
         case ModDest::lfo2Rate:    return lfo (1, "rate");
         case ModDest::lfo3Rate:    return lfo (2, "rate");
         case ModDest::lfo4Rate:    return lfo (3, "rate");
+       #define IMPOOR_CASE3(e, n, id) case ModDest::e: return id;
+       #define IMPOOR_CASE4(e, n, id, f) case ModDest::e: return id;
+        IMPOOR_VOICE_EXTRA_DESTS (IMPOOR_CASE3)
+        IMPOOR_FX_DESTS (IMPOOR_CASE4)
+       #undef IMPOOR_CASE3
+       #undef IMPOOR_CASE4
+        case ModDest::masterVolume: return "master";
         case ModDest::oscAPitch:
         case ModDest::oscBPitch:
         case ModDest::none:
         case ModDest::count:       break;
     }
     return {};
+}
+
+const juce::StringArray& modDestNames()
+{
+    static const juce::StringArray names = []
+    {
+        juce::StringArray n {
+            "None",
+            "A WT Pos", "A Warp", "A Pitch", "A Fine", "A Level", "A Pan", "A Detune", "A Blend", "A Width",
+            "B WT Pos", "B Warp", "B Pitch", "B Fine", "B Level", "B Pan", "B Detune", "B Blend", "B Width",
+            "Sub Level", "Noise Level",
+            "Filter Cutoff", "Filter Reso", "Filter Drive", "Filter Mix",
+            "LFO 1 Rate", "LFO 2 Rate", "LFO 3 Rate", "LFO 4 Rate" };
+       #define IMPOOR_NAME3(e, name, id) n.add (name);
+       #define IMPOOR_NAME4(e, name, id, f) n.add (name);
+        IMPOOR_VOICE_EXTRA_DESTS (IMPOOR_NAME3)
+        IMPOOR_FX_DESTS (IMPOOR_NAME4)
+       #undef IMPOOR_NAME3
+       #undef IMPOOR_NAME4
+        n.add ("Master Volume");
+        jassert (n.size() == (int) ModDest::count);
+        return n;
+    }();
+    return names;
+}
+
+ModDest modDestForParam (const juce::String& paramID)
+{
+    if (paramID == osc (0, "semi")) return ModDest::oscAPitch;
+    if (paramID == osc (1, "semi")) return ModDest::oscBPitch;
+
+    for (int d = 1; d < (int) ModDest::count; ++d)
+        if (modDestParamID ((ModDest) d) == paramID)
+            return (ModDest) d;
+    return ModDest::none;
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -189,7 +231,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     {
         const juce::String n = "Mod " + juce::String (s + 1) + " ";
         add<APC> (layout, mod (s, "src"), n + "Source", modSourceNames, 0);
-        add<APC> (layout, mod (s, "dst"), n + "Destination", modDestNames, 0);
+        add<APC> (layout, mod (s, "dst"), n + "Destination", modDestNames(), 0);
         add<APF> (layout, mod (s, "amt"), n + "Amount", Range (-1.0f, 1.0f), 0.0f, percent());
     }
 

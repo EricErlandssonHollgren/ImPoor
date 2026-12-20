@@ -15,7 +15,11 @@ A free wavetable synthesizer plugin (VST3 + standalone) built with [JUCE](https:
   drive, mix, keytracking and per-source routing
 - **4 envelopes** (AHDSR, env 1 drives the amp) and **4 LFOs** (7 shapes, tempo sync, free/retrig/one-shot)
 - **16-slot modulation matrix**: envelopes, LFOs, velocity, note, mod wheel, aftertouch, random and
-  4 macros to 28 destinations
+  4 macros to 85 destinations (oscillators, filter, envelope times, LFO rates, every effect knob
+  and master volume)
+- **Drag-and-drop modulation**: drag an LFO or ENV tab, a macro's handle, or a source chip on the
+  FX page onto a knob. A coloured ring shows the depth (drag the ring to change it, Shift for fine,
+  double-click it to remove, right-click for more) and a white dot shows the modulation live
 - **Effects**: distortion (6 types), flanger, phaser, chorus, delay (synced, ping-pong), compressor,
   3-band EQ and reverb
 - Polyphony up to 32 voices, mono/legato with glide, pitch bend range, velocity sensitivity
@@ -62,8 +66,9 @@ With a folder argument it also writes a WAV file per preset and screenshots of t
 
 `--knobs` runs the knob test instead: for every parameter it sets up a patch where that knob
 should be audible, renders it at several positions and checks the sound changes. It also checks
-that every parameter has a control on screen and that no control can take keyboard focus
-(so the computer keyboard keeps playing notes after you touch a knob):
+that every parameter has a control on screen, that no control can take keyboard focus
+(so the computer keyboard keeps playing notes after you touch a knob), that every modulation
+destination changes the sound, and that dropping a source on each knob fills in the matrix:
 
 ```powershell
 .\build\ImPoorRenderTest_artefacts\Release\ImPoorRenderTest.exe --knobs
@@ -78,8 +83,8 @@ Source/
   PluginProcessor.*   audio processor
   PluginEditor.*      main window
   dsp/                wavetables, voices, filter, synth engine, effects
-  gui/                look and feel, knobs, panels and displays
-tests/RenderTest.cpp  offline preset test
+  gui/                look and feel, knobs, panels, displays and drag-and-drop modulation
+tests/                offline preset, knob and modulation tests
 external/JUCE         JUCE framework (git submodule, pinned to 9.0.7)
 ```
 

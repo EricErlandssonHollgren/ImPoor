@@ -8,7 +8,12 @@ class SynthEngine
 {
 public:
     void prepare (double sampleRate, const WavetableBank* bank);
-    void process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, const EngineParams& params);
+    // Renders samples [start, start + num) and handles the MIDI events that fall in that range.
+    void process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, int start, int num, const EngineParams& params);
+
+    // Modulation source values for global destinations (effects, master): taken from the
+    // most recently played voice that is still sounding. Returns false if no voice is sounding.
+    bool getGlobalSources (float* out, const EngineParams& params) noexcept;
     void allNotesOff();
 
     int getNumActiveVoices() const noexcept;
@@ -26,4 +31,5 @@ private:
     std::vector<int> heldNotes;      // for mono / legato note priority
     bool sustainPedal = false;
     float lastPitch = 60.0f;
+    float lastSources[(int) Params::ModSource::count] {};
 };

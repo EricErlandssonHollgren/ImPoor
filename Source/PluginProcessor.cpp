@@ -160,14 +160,23 @@ void ImPoorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     keyboardState.processNextMidiBuffer (midi, 0, buffer.getNumSamples(), true);
 
     readParameters();
-    engine.process (buffer, midi, engineParams);
-    effects.process (buffer, fxParams);
 
-    // Master volume after the effects, ramped to avoid zipper noise.
-    const float masterGain = engineParams.master;
-    if (lastMaster < 0.0f) lastMaster = masterGain;
-    buffer.applyGainRamp (0, buffer.getNumSamples(), lastMaster, masterGain);
-    lastMaster = masterGain;
+    // Render in short chunks so modulation of the effects and master volume moves smoothly.
+    const int total = buffer.getNumSamples();
+    for (int start = 0; start < total; start += modChunk)
+    {
+        const int num = juce::jmin (modChunk, total - start);
+        engine.process (buffer, midi, start, num, engineParams);
+        applyGlobalModulation (start + num >= total);
+
+        juce::AudioBuffer<float> chunk (buffer.getArrayOfWritePointers(), buffer.getNumChannels(), start, num);
+        effects.process (chunk, fxModulated);
+
+        // Master volume after the effects, ramped to avoid zipper noise.
+        if (lastMaster < 0.0f) lastMaster = masterModulated;
+        chunk.applyGainRamp (0, num, lastMaster, masterModulated);
+        lastMaster = masterModulated;
+    }
 
     // Safety: never let a runaway patch blast the speakers.
     for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
@@ -182,6 +191,53 @@ void ImPoorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     activeVoices.store (engine.getNumActiveVoices());
     outputLevel.store (buffer.getMagnitude (0, buffer.getNumSamples()));
     midi.clear();
+}
+
+void ImPoorProcessor::applyGlobalModulation (bool storeDisplay)
+{
+    using Params::ModDest;
+    constexpr int numDest = (int) ModDest::count;
+
+    fxModulated = fxParams;
+    masterModulated = engineParams.master;
+
+    if (! engineParams.anyModulation)
+    {
+        if (storeDisplay)
+            for (auto& d : modDisplay)
+                d.store (0.0f, std::memory_order_relaxed);
+        return;
+    }
+
+    float sources[(int) Params::ModSource::count];
+    const bool voiceSounding = engine.getGlobalSources (sources, engineParams);
+
+    float sum[numDest] {};
+    for (const auto& slot : engineParams.mods)
+        if (slot.source > 0 && slot.dest > 0 && slot.amount != 0.0f
+            && slot.source < (int) Params::ModSource::count && slot.dest < numDest)
+            sum[slot.dest] += slot.amount * sources[slot.source];
+
+    auto modded = [&] (ModDest d, float base)
+    {
+        auto* param = engineParams.destParam[(int) d];
+        if (param == nullptr || sum[(int) d] == 0.0f)
+            return base;
+        return param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, param->convertTo0to1 (base) + sum[(int) d]));
+    };
+
+   #define IMPOOR_APPLY_FX(e, n, id, field) fxModulated.field = modded (ModDest::e, fxParams.field);
+    IMPOOR_FX_DESTS (IMPOOR_APPLY_FX)
+   #undef IMPOOR_APPLY_FX
+    masterModulated = modded (ModDest::masterVolume, engineParams.master);
+
+    if (storeDisplay)
+        for (int d = 0; d < numDest; ++d)
+        {
+            // Per-voice destinations only move while a note is sounding.
+            const bool global = d >= (int) Params::firstGlobalDest;
+            modDisplay[d].store (global || voiceSounding ? sum[d] : 0.0f, std::memory_order_relaxed);
+        }
 }
 
 juce::AudioProcessorEditor* ImPoorProcessor::createEditor()

@@ -7,6 +7,7 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <set>
 
 namespace KnobTest
 {
@@ -194,6 +195,130 @@ inline void collectControls (juce::Component& c, juce::StringArray& ids, juce::S
         collectControls (*child, ids, focusable);
 }
 
+inline juce::String paramForDest (Params::ModDest d)
+{
+    if (d == Params::ModDest::oscAPitch) return Params::osc (0, "semi");
+    if (d == Params::ModDest::oscBPitch) return Params::osc (1, "semi");
+    return Params::modDestParamID (d);
+}
+
+inline void applySettings (ImPoorProcessor& proc, const Settings& settings)
+{
+    for (const auto& [sid, value] : settings)
+        if (auto* sp = proc.apvts.getParameter (sid))
+            sp->setValueNotifyingHost (sp->convertTo0to1 (value));
+}
+
+// Every modulation destination: routing Macro 1 to it must change the sound.
+inline std::vector<juce::String> testDestinations (ImPoorProcessor& proc)
+{
+    std::vector<juce::String> dead;
+    for (int d = 1; d < (int) Params::ModDest::count; ++d)
+    {
+        const auto dest = (Params::ModDest) d;
+        const auto id = paramForDest (dest);
+        const auto ctx = contextFor (id);
+        juce::AudioBuffer<float> plain, modulated;
+
+        proc.presets.loadFactoryPreset (0);
+        applySettings (proc, ctx.settings);
+        render (proc, ctx, plain);
+
+        proc.presets.loadFactoryPreset (0);
+        applySettings (proc, ctx.settings);
+        const float base = proc.apvts.getParameter (id)->getValue();
+        Settings route;
+        modRoute (route, Params::numModSlots - 1, Params::ModSource::macro1, dest, base > 0.5f ? -0.5f : 0.5f);
+        route.push_back ({ Params::macro (0), 1.0f });
+        applySettings (proc, route);
+        render (proc, ctx, modulated);
+
+        const double level = juce::jmax (rms (plain), rms (modulated));
+        const double changeDb = juce::Decibels::gainToDecibels (diffRms (plain, modulated) / juce::jmax (level, 1.0e-12), -200.0);
+        if (changeDb < -60.0)
+            dead.push_back (Params::modDestNames()[d] + " (" + juce::String (changeDb, 1) + " dB)");
+    }
+    return dead;
+}
+
+template <typename T>
+void findAll (juce::Component& c, std::vector<T*>& out)
+{
+    if (auto* t = dynamic_cast<T*> (&c))
+        out.push_back (t);
+    for (auto* child : c.getChildren())
+        findAll (*child, out);
+}
+
+// Drag and drop: dropping a source on every modulatable knob fills in a matrix slot.
+inline std::vector<juce::String> testDragAndDrop (ImPoorProcessor& proc)
+{
+    std::vector<juce::String> problems;
+    std::unique_ptr<juce::AudioProcessorEditor> editor (proc.createEditor());
+
+    std::vector<Knob*> knobs;
+    std::vector<ModSourceTab*> tabs;
+    std::vector<ModHandle*> handles;
+    findAll (*editor, knobs);
+    findAll (*editor, tabs);
+    findAll (*editor, handles);
+
+    if (tabs.size() != 20)   problems.push_back ("expected 20 draggable sources (8 tabs, 12 FX-page chips), found " + juce::String ((int) tabs.size()));
+    if (handles.size() != 4) problems.push_back ("expected 4 macro drag handles, found " + juce::String ((int) handles.size()));
+    if (juce::DragAndDropContainer::findParentDragContainerFor (tabs.empty() ? (juce::Component*) editor.get() : tabs.front()) == nullptr)
+        problems.push_back ("editor is not a drag-and-drop container");
+
+    std::vector<juce::ComboBox*> boxes;
+    findAll (*editor, boxes);
+    for (auto* b : boxes)
+        if (b->getComponentID() == Params::mod (0, "dst") && b->getNumItems() != (int) Params::ModDest::count)
+            problems.push_back ("matrix destination menu has " + juce::String (b->getNumItems()) + " items");
+
+    std::set<int> covered;
+    auto* src0 = proc.apvts.getParameter (Params::mod (0, "src"));
+    auto* dst0 = proc.apvts.getParameter (Params::mod (0, "dst"));
+    auto* amt0 = proc.apvts.getParameter (Params::mod (0, "amt"));
+    auto value = [] (juce::RangedAudioParameter* p) { return p->convertFrom0to1 (p->getValue()); };
+
+    for (auto* knob : knobs)
+    {
+        if (knob->getModDest() == Params::ModDest::none)
+            continue;
+
+        proc.presets.loadFactoryPreset (0);
+        const int source = (int) Params::ModSource::lfo2;
+        const juce::DragAndDropTarget::SourceDetails details (juce::var ("impoor-mod-source:" + juce::String (source)), nullptr, {});
+        if (! knob->isInterestedInDragSource (details))
+        {
+            problems.push_back (knob->getComponentID() + ": refuses the drop");
+            continue;
+        }
+        knob->itemDropped (details);
+
+        if (juce::roundToInt (value (src0)) != source || juce::roundToInt (value (dst0)) != (int) knob->getModDest()
+            || std::abs (value (amt0) - 0.35f) > 0.01f)
+            problems.push_back (knob->getComponentID() + ": drop did not fill in slot 1 correctly");
+        else
+            covered.insert ((int) knob->getModDest());
+
+        // Dropping the same source again must not use a second slot.
+        knob->itemDropped (details);
+        if (juce::roundToInt (value (proc.apvts.getParameter (Params::mod (1, "src")))) != 0)
+            problems.push_back (knob->getComponentID() + ": a second drop of the same source used another slot");
+    }
+
+    for (int d = 1; d < (int) Params::ModDest::count; ++d)
+        if (covered.count (d) == 0)
+            problems.push_back ("no knob to drop on for destination " + Params::modDestNames()[d]);
+
+    // A non-modulation drag must be ignored.
+    if (! knobs.empty() && knobs.front()->isInterestedInDragSource ({ juce::var ("something else"), nullptr, {} }))
+        problems.push_back ("knobs accept unrelated drags");
+
+    proc.presets.loadFactoryPreset (0);
+    return problems;
+}
+
 inline int run (ImPoorProcessor& proc)
 {
     int failures = 0;
@@ -271,6 +396,8 @@ inline int run (ImPoorProcessor& proc)
     report ("Silent test patch", silent);
     report ("No control in the editor", noControl);
     report ("Controls that take keyboard focus", focusable);
+    report ("Modulation destinations with no audible effect", testDestinations (proc));
+    report ("Drag-and-drop problems", testDragAndDrop (proc));
     return failures;
 }
 }

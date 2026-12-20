@@ -6,8 +6,10 @@
 #include "Presets.h"
 #include "dsp/SynthEngine.h"
 #include "dsp/Effects.h"
+#include "ModulationDisplay.h"
 
-class ImPoorProcessor : public juce::AudioProcessor
+class ImPoorProcessor : public juce::AudioProcessor,
+                        public ModulationDisplay
 {
 public:
     ImPoorProcessor();
@@ -44,9 +46,15 @@ public:
     int getActiveVoiceCount() const noexcept                { return activeVoices.load(); }
     float getOutputLevel() const noexcept                   { return outputLevel.load(); }
 
+    float getModulationOffset (int dest) const noexcept override
+    {
+        return juce::isPositiveAndBelow (dest, (int) Params::ModDest::count) ? modDisplay[dest].load (std::memory_order_relaxed) : 0.0f;
+    }
+
 private:
     void cacheParameters();
     void readParameters();
+    void applyGlobalModulation (bool storeDisplay);
 
     juce::SharedResourcePointer<WavetableBank> wavetables;
     SynthEngine engine;
@@ -89,6 +97,11 @@ private:
         IMPOOR_FLAT_PARAMS (IMPOOR_DECLARE_REF)
        #undef IMPOOR_DECLARE_REF
     } flat;
+
+    static constexpr int modChunk = 64;   // effects modulation is updated every 64 samples
+    FxParams fxModulated;
+    float masterModulated = 0.7f;
+    std::atomic<float> modDisplay[(int) Params::ModDest::count] {};
 
     float lastMaster = -1.0f;
     std::atomic<int> activeVoices { 0 };

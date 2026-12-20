@@ -172,6 +172,9 @@ public:
 
     void render (float* left, float* right, int numSamples, const EngineParams& p, const GlobalModState& g) noexcept;
 
+    // Latest modulation source values (indexed by Params::ModSource).
+    const float* getSources() const noexcept    { return sources; }
+
 private:
     static constexpr int controlBlock = 32;
     static constexpr int maxUnison = Params::maxUnison;
@@ -210,7 +213,9 @@ private:
     Envelope modEnv[Params::numEnvelopes - 1];
     Lfo lfos[Params::numLfos];
     float lfoValues[Params::numLfos] {};
+    float sources[(int) Params::ModSource::count] {};
     float modSum[numDest] {};
+    EnvSettings envSet[Params::numEnvelopes];   // envelope settings after modulation
 
     OscState osc[2];
 

@@ -30,6 +30,12 @@ constexpr ModDest oscDest[2][9] {
 enum OscDestIndex { dPos, dWarp, dPitch, dFine, dLevel, dPan, dDetune, dBlend, dWidth };
 
 constexpr ModDest lfoRateDest[Params::numLfos] { ModDest::lfo1Rate, ModDest::lfo2Rate, ModDest::lfo3Rate, ModDest::lfo4Rate };
+
+constexpr ModDest envDest[Params::numEnvelopes][4] {
+    { ModDest::env1Attack, ModDest::env1Decay, ModDest::env1Sustain, ModDest::env1Release },
+    { ModDest::env2Attack, ModDest::env2Decay, ModDest::env2Sustain, ModDest::env2Release },
+    { ModDest::env3Attack, ModDest::env3Decay, ModDest::env3Sustain, ModDest::env3Release },
+    { ModDest::env4Attack, ModDest::env4Decay, ModDest::env4Sustain, ModDest::env4Release } };
 }
 
 void Voice::prepare (double sr, const WavetableBank* wavetables, int voiceIndex)
@@ -124,7 +130,8 @@ void Voice::updateControl (const EngineParams& p, const GlobalModState& g, int s
     const double dt = samples / sampleRate;
 
     // ---- Modulation sources ------------------------------------------------
-    float src[(int) ModSource::count] {};
+    float* src = sources;
+    src[(int) ModSource::env1] = ampEnv.getValue();
     src[(int) ModSource::env2] = modEnv[0].getValue();
     src[(int) ModSource::env3] = modEnv[1].getValue();
     src[(int) ModSource::env4] = modEnv[2].getValue();
@@ -153,6 +160,19 @@ void Voice::updateControl (const EngineParams& p, const GlobalModState& g, int s
             if (slot.source > 0 && slot.dest > 0 && slot.amount != 0.0f
                 && slot.source < (int) ModSource::count && slot.dest < numDest)
                 modSum[slot.dest] += slot.amount * src[slot.source];
+
+    // ---- Envelope settings ----------------------------------------------------
+    for (int e = 0; e < Params::numEnvelopes; ++e)
+    {
+        envSet[e] = p.env[e];
+        if (p.anyModulation)
+        {
+            envSet[e].attack  = modded (envDest[e][0], p.env[e].attack, p);
+            envSet[e].decay   = modded (envDest[e][1], p.env[e].decay, p);
+            envSet[e].sustain = modded (envDest[e][2], p.env[e].sustain, p);
+            envSet[e].release = modded (envDest[e][3], p.env[e].release, p);
+        }
+    }
 
     // ---- Pitch & glide ------------------------------------------------------
     if (p.glide > 0.0005f)
@@ -228,7 +248,7 @@ void Voice::updateControl (const EngineParams& p, const GlobalModState& g, int s
     {
         subInc = juce::jmin (0.49, midiToHz (basePitch + p.subOctave * 12.0f) / sampleRate);
         const float lv = modded (ModDest::subLevel, p.subLevel, p);
-        panGains (p.subPan, subGainL, subGainR);
+        panGains (modded (ModDest::subPan, p.subPan, p), subGainL, subGainR);
         subGainL *= lv;
         subGainR *= lv;
     }
@@ -236,7 +256,7 @@ void Voice::updateControl (const EngineParams& p, const GlobalModState& g, int s
     if (p.noiseOn)
     {
         const float lv = modded (ModDest::noiseLevel, p.noiseLevel, p);
-        panGains (p.noisePan, noiseGainL, noiseGainR);
+        panGains (modded (ModDest::noisePan, p.noisePan, p), noiseGainL, noiseGainR);
         noiseGainL *= lv;
         noiseGainR *= lv;
     }
@@ -245,7 +265,7 @@ void Voice::updateControl (const EngineParams& p, const GlobalModState& g, int s
     if (p.filterOn)
     {
         float cutoff = modded (ModDest::filterCutoff, p.cutoff, p);
-        cutoff *= std::pow (2.0f, (currentPitch - 60.0f) / 12.0f * p.keytrack);
+        cutoff *= std::pow (2.0f, (currentPitch - 60.0f) / 12.0f * modded (ModDest::filterKeytrack, p.keytrack, p));
         filter.setup (p.filterType, cutoff,
                       modded (ModDest::filterReso, p.reso, p),
                       modded (ModDest::filterDrive, p.drive, p));
@@ -375,9 +395,9 @@ void Voice::render (float* left, float* right, int numSamples, const EngineParam
         }
         --samplesUntilControl;
 
-        const float amp = ampEnv.process (p.env[0]) * ampGain;
+        const float amp = ampEnv.process (envSet[0]) * ampGain;
         for (int e = 0; e < Params::numEnvelopes - 1; ++e)
-            modEnv[e].process (p.env[e + 1]);
+            modEnv[e].process (envSet[e + 1]);
 
         // Osc B runs first so Osc A can use it for FM/AM/RM; B uses A's previous sample.
         float bL = 0.0f, bR = 0.0f, aL = 0.0f, aR = 0.0f;

@@ -198,6 +198,37 @@ int main (int argc, char** argv)
             }
         }
         editor.reset();
+
+        // A screenshot with some drag-and-drop modulation on the knobs.
+        proc.presets.loadFactoryPreset (0);
+        editor.reset (proc.createEditor());
+        if (auto* ed = dynamic_cast<ImPoorEditor*> (editor.get()))
+        {
+            std::vector<Knob*> editorKnobs;
+            KnobTest::findAll (*ed, editorKnobs);
+            auto drop = [&editorKnobs] (const char* id, Params::ModSource source)
+            {
+                for (auto* k : editorKnobs)
+                    if (k->getComponentID() == id)
+                        k->itemDropped ({ juce::var ("impoor-mod-source:" + juce::String ((int) source)), nullptr, {} });
+            };
+            proc.apvts.getParameter ("filter_on")->setValueNotifyingHost (1.0f);
+            proc.apvts.getParameter ("filter_cutoff")->setValueNotifyingHost (0.45f);
+            drop ("filter_cutoff", Params::ModSource::env2);
+            drop ("filter_cutoff", Params::ModSource::lfo1);
+            drop ("oscA_pos", Params::ModSource::lfo1);
+            drop ("oscA_semi", Params::ModSource::env2);
+            drop ("sub_level", Params::ModSource::macro1);
+            drop ("filter_reso", Params::ModSource::macro2);
+            ed->showPage (0);
+            const auto image = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+            juce::FileOutputStream png (outFolder.getChildFile ("screenshot-modulation.png"));
+            png.setPosition (0);
+            png.truncate();
+            juce::PNGImageFormat().writeImageToStream (image, png);
+        }
+        editor.reset();
+        proc.presets.loadFactoryPreset (0);
     }
 
     std::printf ("%d failure(s)\n", failures);

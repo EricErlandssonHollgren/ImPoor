@@ -7,8 +7,8 @@ using namespace Colours_;
 // ======================================================================================
 // Knob / Choice / Toggle
 // ======================================================================================
-Knob::Knob (APVTS& state, const juce::String& paramID, const juce::String& labelText, juce::Colour colour)
-    : name (labelText), param (state.getParameter (paramID))
+Knob::Knob (APVTS& s, const juce::String& paramID, const juce::String& labelText, juce::Colour colour)
+    : state (s), name (labelText), param (s.getParameter (paramID))
 {
     jassert (param != nullptr);
     setComponentID (paramID);
@@ -32,6 +32,271 @@ Knob::Knob (APVTS& state, const juce::String& paramID, const juce::String& label
     label.setFont (ImPoorLookAndFeel::font (11.5f));
     addAndMakeVisible (label);
     updateLabel();
+
+    dest = Params::modDestForParam (paramID);
+    if (dest != Params::ModDest::none)
+    {
+        matrix = std::make_unique<ModLinks::Matrix> (s);
+        display = dynamic_cast<ModulationDisplay*> (&s.processor);
+        slider.setTooltip (param->getName (64) + "\nDrop an LFO, envelope or macro here to modulate it");
+        addAndMakeVisible (ring);
+        refreshLinks();
+        startTimerHz (20);
+    }
+}
+
+void Knob::setModSource (int source)
+{
+    handle = std::make_unique<ModHandle> (source);
+    addAndMakeVisible (*handle);
+    resized();
+}
+
+void Knob::refreshLinks()
+{
+    auto now = matrix->linksTo (dest);
+    if (now == links)
+        return;
+
+    // A newly added link becomes the one the ring edits.
+    for (const auto& l : now)
+        if (std::none_of (links.begin(), links.end(), [&l] (const ModLinks::Link& o) { return o.slot == l.slot; }))
+            selectedSlot = l.slot;
+
+    links = std::move (now);
+    if (selectedLink() == nullptr)
+        selectedSlot = links.empty() ? -1 : links.front().slot;
+
+    if (auto* link = selectedLink())
+        ring.setTooltip (ModLinks::nameOf (link->source) + " " + juce::String (juce::roundToInt (link->amount * 100.0f)) + "%"
+                         + (links.size() > 1 ? " (+" + juce::String ((int) links.size() - 1) + " more)" : juce::String())
+                         + "\nDrag the ring to change the depth, double-click it to remove, right-click for more");
+    else
+        ring.setTooltip ({});
+    ring.repaint();
+}
+
+const ModLinks::Link* Knob::selectedLink() const
+{
+    for (const auto& l : links)
+        if (l.slot == selectedSlot)
+            return &l;
+    return nullptr;
+}
+
+void Knob::timerCallback()
+{
+    if (! isShowing())
+        return;
+
+    refreshLinks();
+
+    // Keep the live-modulation dot moving.
+    if (! links.empty() && display != nullptr)
+    {
+        const float offset = display->getModulationOffset ((int) dest);
+        if (std::abs (offset - lastOffset) > 1.0e-4f)
+        {
+            lastOffset = offset;
+            ring.repaint();
+        }
+    }
+}
+
+void Knob::mouseDown (const juce::MouseEvent& e)
+{
+    if (e.mods.isPopupMenu() && ! links.empty())
+        showModMenu();
+}
+
+void Knob::showModMenu()
+{
+    juce::PopupMenu menu;
+    menu.addSectionHeader ("Modulation");
+    int id = 1;
+    std::vector<std::function<void()>> actions;
+    juce::Component::SafePointer<Knob> safe (this);
+
+    for (const auto& l : links)
+    {
+        const auto name_ = ModLinks::nameOf (l.source) + " (" + juce::String (juce::roundToInt (l.amount * 100.0f)) + "%)";
+        juce::PopupMenu sub;
+        const int slot = l.slot;
+        const float amount = l.amount;
+        sub.addItem (id++, "Edit with the ring", true, slot == selectedSlot);
+        actions.push_back ([safe, slot] { if (safe != nullptr) { safe->selectedSlot = slot; safe->links.clear(); safe->refreshLinks(); } });
+        sub.addItem (id++, "Invert");
+        actions.push_back ([safe, slot, amount] { if (safe != nullptr) safe->matrix->setAmount (slot, -amount); });
+        sub.addItem (id++, "Remove");
+        actions.push_back ([safe, slot] { if (safe != nullptr) safe->matrix->remove (slot); });
+        menu.addSubMenu (name_, sub, true, nullptr, slot == selectedSlot);
+    }
+
+    menu.addSeparator();
+    menu.addItem (id++, "Remove all modulation");
+    actions.push_back ([safe] { if (safe != nullptr) for (const auto& l : safe->matrix->linksTo (safe->dest)) safe->matrix->remove (l.slot); });
+
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&slider),
+                        [actions = std::move (actions)] (int result)
+                        {
+                            if (result > 0 && result <= (int) actions.size())
+                                actions[(size_t) result - 1]();
+                        });
+}
+
+bool Knob::isInterestedInDragSource (const SourceDetails& details)
+{
+    return dest != Params::ModDest::none && ModLinks::sourceFromDrag (details.description) > 0;
+}
+
+void Knob::itemDragEnter (const SourceDetails&)  { dropHighlight = true; ring.repaint(); }
+void Knob::itemDragExit (const SourceDetails&)   { dropHighlight = false; ring.repaint(); }
+
+void Knob::itemDropped (const SourceDetails& details)
+{
+    dropHighlight = false;
+    const int source = ModLinks::sourceFromDrag (details.description);
+    const int slot = matrix->add (source, dest, 0.35f);
+
+    if (slot < 0)
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Modulation slots full",
+            "All " + juce::String (Params::numModSlots) + " modulation slots are in use. "
+            "Remove one on the MATRIX page (or right-click a modulated knob) and try again.", "OK", this);
+    }
+    else
+    {
+        selectedSlot = slot;
+        links.clear();
+        refreshLinks();
+    }
+    ring.repaint();
+}
+
+// ---- Modulation ring ----------------------------------------------------------------
+namespace
+{
+    struct RingGeometry
+    {
+        juce::Point<float> centre;
+        float radius, trackWidth, arcRadius;
+    };
+
+    // Must match ImPoorLookAndFeel::drawRotarySlider.
+    RingGeometry ringGeometry (juce::Rectangle<int> sliderArea)
+    {
+        const auto bounds = sliderArea.toFloat().reduced (3.0f);
+        RingGeometry r;
+        r.radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
+        r.centre = bounds.getCentre();
+        r.trackWidth = juce::jmax (2.5f, r.radius * 0.14f);
+        r.arcRadius = r.radius - r.trackWidth * 0.5f;
+        return r;
+    }
+}
+
+void Knob::Ring::paint (juce::Graphics& g)
+{
+    const auto geo = ringGeometry (getLocalBounds());
+    const auto rotary = owner.slider.getRotaryParameters();
+    auto angleOf = [&] (float norm) { return rotary.startAngleRadians + juce::jlimit (0.0f, 1.0f, norm) * (rotary.endAngleRadians - rotary.startAngleRadians); };
+
+    if (owner.dropHighlight)
+    {
+        g.setColour (Colours_::text.withAlpha (0.25f));
+        g.fillEllipse (juce::Rectangle<float> (geo.radius * 2.0f + 4.0f, geo.radius * 2.0f + 4.0f).withCentre (geo.centre));
+        g.setColour (Colours_::text);
+        g.drawEllipse (juce::Rectangle<float> (geo.radius * 2.0f + 3.0f, geo.radius * 2.0f + 3.0f).withCentre (geo.centre), 1.5f);
+    }
+
+    const auto* link = owner.selectedLink();
+    if (link == nullptr)
+        return;
+
+    const float base = owner.param->getValue();
+    const bool bipolar = Params::isBipolarSource (link->source);
+    const float from = bipolar ? base - link->amount : base;
+    const float to = base + link->amount;
+    const auto colour = ModLinks::colourFor (link->source);
+
+    // Depth ring just outside the knob's track.
+    const float ringRadius = geo.arcRadius + geo.trackWidth * 0.5f + 1.3f;
+    juce::Path arc;
+    const float a0 = angleOf (juce::jmin (from, to)), a1 = angleOf (juce::jmax (from, to));
+    arc.addCentredArc (geo.centre.x, geo.centre.y, ringRadius, ringRadius, 0.0f, a0, juce::jmax (a1, a0 + 0.04f), true);
+    g.setColour (colour);
+    g.strokePath (arc, juce::PathStrokeType (2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // Live position: where the modulation is moving the knob right now.
+    if (owner.display != nullptr)
+    {
+        const float now = base + owner.display->getModulationOffset ((int) owner.dest);
+        const float angle = angleOf (now);
+        const auto p = geo.centre.getPointOnCircumference (geo.arcRadius, angle);
+        g.setColour (juce::Colours::white);
+        g.fillEllipse (juce::Rectangle<float> (geo.trackWidth + 1.5f, geo.trackWidth + 1.5f).withCentre (p));
+    }
+
+    if (owner.links.size() > 1)
+    {
+        const auto badge = juce::Rectangle<float> (12.0f, 12.0f).withCentre ({ geo.centre.x + geo.radius * 0.8f, geo.centre.y - geo.radius * 0.8f });
+        g.setColour (colour);
+        g.fillEllipse (badge);
+        g.setColour (Colours_::background);
+        g.setFont (ImPoorLookAndFeel::font (9.5f, true));
+        g.drawText (juce::String ((int) owner.links.size()), badge, juce::Justification::centred);
+    }
+}
+
+bool Knob::Ring::hitTest (int x, int y)
+{
+    if (owner.links.empty())
+        return false;
+    // Only the outer band (the ring and the track under it); the middle still turns the knob.
+    const auto geo = ringGeometry (getLocalBounds());
+    const float d = geo.centre.getDistanceFrom ({ (float) x, (float) y });
+    return d >= geo.arcRadius - geo.trackWidth * 0.9f && d <= geo.radius + 3.0f;
+}
+
+void Knob::Ring::mouseDown (const juce::MouseEvent& e)
+{
+    editingSlot = -1;
+    if (e.mods.isPopupMenu())
+    {
+        owner.showModMenu();
+        return;
+    }
+    if (const auto* link = owner.selectedLink())
+    {
+        editingSlot = link->slot;
+        startAmount = link->amount;
+        owner.matrix->beginAmountGesture (editingSlot);
+    }
+}
+
+void Knob::Ring::mouseDrag (const juce::MouseEvent& e)
+{
+    if (editingSlot < 0)
+        return;
+    // Up or right increases the depth; hold Shift for fine control.
+    const float pixels = (float) (e.getDistanceFromDragStartX() - e.getDistanceFromDragStartY());
+    const float sensitivity = e.mods.isShiftDown() ? 1.0f / 1000.0f : 1.0f / 200.0f;
+    owner.matrix->setAmount (editingSlot, startAmount + pixels * sensitivity);
+    owner.refreshLinks();
+}
+
+void Knob::Ring::mouseUp (const juce::MouseEvent&)
+{
+    if (editingSlot >= 0)
+        owner.matrix->endAmountGesture (editingSlot);
+    editingSlot = -1;
+}
+
+void Knob::Ring::mouseDoubleClick (const juce::MouseEvent&)
+{
+    if (const auto* link = owner.selectedLink())
+        owner.matrix->remove (link->slot);
+    owner.refreshLinks();
 }
 
 void Knob::updateLabel()
@@ -45,8 +310,15 @@ void Knob::resized()
 {
     auto r = getLocalBounds();
     label.setBounds (r.removeFromBottom (15));
+    if (handle != nullptr)
+    {
+        // Macro knobs: drag handle in the top-right corner, knob made a little smaller to fit.
+        handle->setBounds (getWidth() - 14, 0, 14, 14);
+        r = r.withTrimmedTop (6);
+    }
     const int size = juce::jmin (r.getWidth(), r.getHeight());
     slider.setBounds (r.withSizeKeepingCentre (size, size));
+    ring.setBounds (slider.getBounds());
 }
 
 Choice::Choice (APVTS& state, const juce::String& paramID)
@@ -566,7 +838,8 @@ EnvelopePanel::EnvelopePanel (APVTS& s) : Panel ("ENVELOPES", accent3)
 {
     for (int i = 0; i < Params::numEnvelopes; ++i)
     {
-        auto* tab = tabs.add (new juce::TextButton (i == 0 ? "ENV 1 (AMP)" : "ENV " + juce::String (i + 1)));
+        const int source = i == 0 ? (int) Params::ModSource::env1 : (int) Params::ModSource::env2 + i - 1;
+        auto* tab = tabs.add (new ModSourceTab (i == 0 ? "ENV 1 (AMP)" : "ENV " + juce::String (i + 1), source));
         tab->setClickingTogglesState (false);
         tab->onClick = [this, i] { show (i); };
         addAndMakeVisible (tab);
@@ -636,7 +909,7 @@ LfoPanel::LfoPanel (APVTS& s) : Panel ("LFOS", accent3)
 {
     for (int i = 0; i < Params::numLfos; ++i)
     {
-        auto* tab = tabs.add (new juce::TextButton ("LFO " + juce::String (i + 1)));
+        auto* tab = tabs.add (new ModSourceTab ("LFO " + juce::String (i + 1), (int) Params::ModSource::lfo1 + i));
         tab->onClick = [this, i] { show (i); };
         addAndMakeVisible (tab);
         addChildComponent (pages.add (new Page (s, i)));
@@ -679,6 +952,42 @@ void LfoPanel::resized()
 // ======================================================================================
 // Matrix
 // ======================================================================================
+namespace
+{
+    // Rebuilds the destination list with group headings. Item IDs stay "index + 1",
+    // which is what the parameter attachment expects.
+    void fillDestinationMenu (juce::ComboBox& box)
+    {
+        using D = Params::ModDest;
+        const int selected = box.getSelectedId();
+        const auto& names = Params::modDestNames();
+        box.clear (juce::dontSendNotification);
+
+        auto addRange = [&] (const char* heading, D first, D last)
+        {
+            if (heading != nullptr)
+                box.addSectionHeading (heading);
+            for (int d = (int) first; d <= (int) last; ++d)
+                box.addItem (names[d], d + 1);
+        };
+
+        addRange (nullptr, D::none, D::none);
+        addRange ("Oscillator A", D::oscAPos, D::oscAWidth);
+        addRange ("Oscillator B", D::oscBPos, D::oscBWidth);
+        addRange ("Sub & Noise", D::subLevel, D::noiseLevel);
+        addRange (nullptr, D::subPan, D::noisePan);
+        addRange ("Filter", D::filterCutoff, D::filterMix);
+        addRange (nullptr, D::filterKeytrack, D::filterKeytrack);
+        addRange ("LFOs", D::lfo1Rate, D::lfo4Rate);
+        addRange ("Envelopes", D::env1Attack, D::env4Release);
+        addRange ("Effects", Params::firstGlobalDest, D::reverbMix);
+        addRange ("Output", D::masterVolume, D::masterVolume);
+        jassert (box.getNumItems() == (int) D::count);
+
+        box.setSelectedId (selected, juce::dontSendNotification);
+    }
+}
+
 MatrixPage::MatrixPage (APVTS& s)
 {
     for (int i = 0; i < Params::numModSlots; ++i)
@@ -689,6 +998,7 @@ MatrixPage::MatrixPage (APVTS& s)
         row.number->setColour (juce::Label::textColourId, textDim);
         row.source = std::make_unique<Choice> (s, Params::mod (i, "src"));
         row.dest = std::make_unique<Choice> (s, Params::mod (i, "dst"));
+        fillDestinationMenu (*row.dest);
         row.amount = std::make_unique<juce::Slider> (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
         row.amount->setColour (juce::Slider::trackColourId, accent3);
         row.amount->setTextBoxStyle (juce::Slider::TextBoxRight, false, 52, 20);
@@ -705,7 +1015,7 @@ MatrixPage::MatrixPage (APVTS& s)
         rows.push_back (std::move (row));
     }
 
-    help.setText ("Pick a source (envelope, LFO, velocity, macro...), a destination knob and how much it moves. "
+    help.setText ("Tip: on the OSC page, drag an LFO or ENV tab (or a macro's handle) onto any knob to fill in a slot here. "
                   "Amounts are bipolar: drag left for negative. Double-click an amount to reset it.",
                   juce::dontSendNotification);
     help.setColour (juce::Label::textColourId, textDim);
@@ -801,7 +1111,8 @@ OscPage::OscPage (APVTS& s, const WavetableBank& bank)
     voicing.setKnobSize (54, 66);
 
     for (int m = 0; m < Params::numMacros; ++m)
-        macros.addKnob (s, Params::macro (m), "MACRO " + juce::String (m + 1));
+        macros.addKnob (s, Params::macro (m), "MACRO " + juce::String (m + 1))
+              .setModSource ((int) Params::ModSource::macro1 + m);
     macros.setKnobSize (54, 66);
 
     for (auto* c : std::initializer_list<juce::Component*> { &oscA, &oscB, &sub, &noise, &filter, &envelopes, &lfos, &voicing, &macros })
@@ -899,6 +1210,22 @@ FxPage::FxPage (APVTS& s)
     eq.addKnob (s, "eq_highGain", "HIGH");
     eq.addKnob (s, "eq_highFreq", "HI FRQ");
 
+    using Src = Params::ModSource;
+    const std::pair<const char*, Src> chips[] {
+        { "ENV 1", Src::env1 }, { "ENV 2", Src::env2 }, { "ENV 3", Src::env3 }, { "ENV 4", Src::env4 },
+        { "LFO 1", Src::lfo1 }, { "LFO 2", Src::lfo2 }, { "LFO 3", Src::lfo3 }, { "LFO 4", Src::lfo4 },
+        { "MACRO 1", Src::macro1 }, { "MACRO 2", Src::macro2 }, { "MACRO 3", Src::macro3 }, { "MACRO 4", Src::macro4 } };
+    for (const auto& [chipText, source] : chips)
+    {
+        auto* chip = sourceChips.add (new ModSourceTab (chipText, (int) source));
+        chip->setTooltip ("Drag onto an effect knob to modulate it with " + ModLinks::nameOf ((int) source));
+        addAndMakeVisible (chip);
+    }
+    sourcesLabel.setText ("MODULATE (drag onto a knob):", juce::dontSendNotification);
+    sourcesLabel.setFont (ImPoorLookAndFeel::font (11.5f, true));
+    sourcesLabel.setColour (juce::Label::textColourId, textDim);
+    addAndMakeVisible (sourcesLabel);
+
     startTimerHz (10);
 
     auto& reverb = make ("REVERB", "reverb_on");
@@ -918,6 +1245,14 @@ void FxPage::timerCallback()
 void FxPage::resized()
 {
     auto area = getLocalBounds().reduced (8);
+
+    auto strip = area.removeFromTop (24);
+    area.removeFromTop (6);
+    sourcesLabel.setBounds (strip.removeFromLeft (200));
+    const int chipW = strip.getWidth() / sourceChips.size();
+    for (auto* chip : sourceChips)
+        chip->setBounds (strip.removeFromLeft (chipW).reduced (2, 0));
+
     const int gap = 8, cols = 2, rows = 4;
     const int w = (area.getWidth() - gap * (cols - 1)) / cols;
     const int h = (area.getHeight() - gap * (rows - 1)) / rows;

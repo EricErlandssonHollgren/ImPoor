@@ -4,6 +4,7 @@
 #include "gui/Panels.h"
 
 class ImPoorEditor : public juce::AudioProcessorEditor,
+                     public juce::DragAndDropContainer,    // drag LFOs/envelopes/macros onto knobs
                      private juce::ChangeListener,
                      private juce::Timer
 {
