@@ -1,0 +1,276 @@
+#pragma once
+
+// Knob test: for every parameter, set up a patch where that parameter should be
+// audible, render it at three positions (0%, 50%, 100%) and check the audio changes.
+// Also checks that every parameter has a control in the editor and that no control
+// can take keyboard focus (which would stop the computer keyboard playing notes).
+
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+namespace KnobTest
+{
+using Settings = std::vector<std::pair<juce::String, float>>;   // plain values
+
+struct Context
+{
+    Settings settings;
+    std::vector<int> notes { 72 };
+    bool overlapPattern = false;   // two overlapping notes (mono, legato, glide)
+    bool pitchBend = false;
+    int velocity = 100;
+};
+
+inline void modRoute (Settings& s, int slot, Params::ModSource src, Params::ModDest dst, float amount)
+{
+    s.push_back ({ Params::mod (slot, "src"), (float) (int) src });
+    s.push_back ({ Params::mod (slot, "dst"), (float) (int) dst });
+    s.push_back ({ Params::mod (slot, "amt"), amount });
+}
+
+inline void filterOn (Settings& s, float cutoff)
+{
+    s.push_back ({ "filter_on", 1.0f });
+    s.push_back ({ "filter_cutoff", cutoff });
+    s.push_back ({ "filter_reso", 0.3f });
+}
+
+// The patch that makes `id` audible.
+inline Context contextFor (const juce::String& id)
+{
+    Context c;
+    auto& s = c.settings;
+    auto has = [&id] (const char* t) { return id.contains (t); };
+
+    if (id.startsWith ("oscA_") || id.startsWith ("oscB_"))
+    {
+        const auto p = id.substring (0, 5);
+        if (p == "oscB_") s.push_back ({ "oscB_on", 1.0f });
+        if (has ("detune") || has ("blend") || has ("width")) s.push_back ({ p + "unison", 5.0f });
+        if (has ("_phase"))   s.push_back ({ p + "rand", 0.0f });
+        if (has ("warpAmt"))  s.push_back ({ p + "warp", (float) (int) Params::Warp::bendPlus });
+        if (has ("_warp") && ! has ("warpAmt")) { s.push_back ({ p + "warpAmt", 0.6f }); s.push_back ({ "oscB_on", 1.0f }); }
+    }
+    else if (id.startsWith ("sub_"))   s.push_back ({ "sub_on", 1.0f });
+    else if (id.startsWith ("noise_")) s.push_back ({ "noise_on", 1.0f });
+    else if (id.startsWith ("filter_"))
+    {
+        filterOn (s, 800.0f);
+        if (has ("routeB"))     s.push_back ({ "oscB_on", 1.0f });
+        if (has ("routeSub"))   s.push_back ({ "sub_on", 1.0f });
+        if (has ("routeNoise")) s.push_back ({ "noise_on", 1.0f });
+    }
+    else if (id.startsWith ("env1_"))
+    {
+        s.push_back ({ "env1_decay", 0.3f });
+        s.push_back ({ "env1_sustain", 0.4f });
+    }
+    else if (id.startsWith ("env"))
+    {
+        const int n = id.substring (3, 4).getIntValue();   // 2..4
+        filterOn (s, 300.0f);
+        modRoute (s, 0, (Params::ModSource) ((int) Params::ModSource::env2 + n - 2), Params::ModDest::filterCutoff, 0.6f);
+        s.push_back ({ Params::env (n - 1, "decay"), 0.3f });
+        s.push_back ({ Params::env (n - 1, "sustain"), 0.3f });
+    }
+    else if (id.startsWith ("lfo"))
+    {
+        const int n = id.substring (3, 4).getIntValue() - 1;
+        filterOn (s, 500.0f);
+        modRoute (s, 0, (Params::ModSource) ((int) Params::ModSource::lfo1 + n), Params::ModDest::filterCutoff, 0.6f);
+        if (has ("_div"))    s.push_back ({ Params::lfo (n, "sync"), 1.0f });
+        if (has ("_sync"))   s.push_back ({ Params::lfo (n, "rate"), 5.0f });   // differs from the synced 1/4 = 2 Hz
+        if (has ("_smooth")) s.push_back ({ Params::lfo (n, "shape"), (float) (int) Params::LfoShape::square });
+    }
+    else if (id.startsWith ("macro"))
+    {
+        const int n = id.substring (5).getIntValue() - 1;
+        filterOn (s, 300.0f);
+        modRoute (s, 0, (Params::ModSource) ((int) Params::ModSource::macro1 + n), Params::ModDest::filterCutoff, 0.6f);
+    }
+    else if (id.startsWith ("mod"))
+    {
+        const int slot = id.fromFirstOccurrenceOf ("mod", false, false).getIntValue() - 1;
+        filterOn (s, 500.0f);
+        if (! has ("_src")) s.push_back ({ Params::mod (slot, "src"), (float) (int) Params::ModSource::lfo1 });
+        if (! has ("_dst")) s.push_back ({ Params::mod (slot, "dst"), (float) (int) Params::ModDest::filterCutoff });
+        if (! has ("_amt")) s.push_back ({ Params::mod (slot, "amt"), 0.6f });
+    }
+    else if (id == "poly")       c.notes = { 60, 64, 67, 71 };
+    else if (id == "legato" || id == "glide")
+    {
+        s.push_back ({ "poly", 1.0f });
+        s.push_back ({ "env1_attack", 0.15f });
+        c.overlapPattern = true;
+    }
+    else if (id == "bend_range") c.pitchBend = true;
+    else if (id == "vel_sens")   c.velocity = 40;
+    else
+    {
+        // Effects: turn the module on and make its controls matter.
+        const auto module = id.upToFirstOccurrenceOf ("_", false, false);
+        s.push_back ({ module + "_on", 1.0f });
+        if (module == "dist")   s.push_back ({ "dist_drive", 0.6f });
+        if (module == "delay")  { s.push_back ({ "delay_mix", 0.5f }); s.push_back ({ "delay_sync", has ("_div") ? 1.0f : 0.0f });
+                                  s.push_back ({ "delay_time", 200.0f }); }   // differs from the synced 1/8D = 375 ms
+        if (module == "comp")   s.push_back ({ "comp_threshold", -30.0f });
+        if (module == "eq")     for (auto g : { "eq_lowGain", "eq_midGain", "eq_highGain" }) s.push_back ({ g, 9.0f });
+    }
+    return c;
+}
+
+inline void render (ImPoorProcessor& proc, const Context& c, juce::AudioBuffer<float>& out)
+{
+    constexpr double sr = 48000.0;
+    constexpr int block = 256;
+    proc.prepareToPlay (sr, block);
+
+    const int total = (int) (sr * 1.6);
+    out.setSize (2, total);
+    juce::AudioBuffer<float> buf (2, block);
+
+    struct Event { int at; juce::MidiMessage msg; };
+    std::vector<Event> events;
+    if (c.pitchBend)
+        events.push_back ({ 0, juce::MidiMessage::pitchWheel (1, 16383) });
+    if (c.overlapPattern)
+    {
+        events.push_back ({ 0, juce::MidiMessage::noteOn (1, 60, (juce::uint8) c.velocity) });
+        events.push_back ({ (int) (sr * 0.3), juce::MidiMessage::noteOn (1, 67, (juce::uint8) c.velocity) });
+        events.push_back ({ (int) (sr * 0.5), juce::MidiMessage::noteOff (1, 60) });
+        events.push_back ({ (int) (sr * 0.8), juce::MidiMessage::noteOff (1, 67) });
+    }
+    else
+    {
+        for (int n : c.notes) events.push_back ({ 0, juce::MidiMessage::noteOn (1, n, (juce::uint8) c.velocity) });
+        for (int n : c.notes) events.push_back ({ (int) (sr * 0.8), juce::MidiMessage::noteOff (1, n) });
+    }
+
+    for (int pos = 0; pos < total; pos += block)
+    {
+        const int n = juce::jmin (block, total - pos);
+        buf.setSize (2, n, false, false, true);
+        juce::MidiBuffer midi;
+        for (const auto& e : events)
+            if (e.at >= pos && e.at < pos + n)
+                midi.addEvent (e.msg, e.at - pos);
+        proc.processBlock (buf, midi);
+        for (int ch = 0; ch < 2; ++ch)
+            out.copyFrom (ch, pos, buf, ch, 0, n);
+    }
+}
+
+inline double rms (const juce::AudioBuffer<float>& b)
+{
+    double sum = 0.0;
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < b.getNumSamples(); ++i)
+            sum += (double) b.getSample (ch, i) * b.getSample (ch, i);
+    return std::sqrt (sum / (2.0 * b.getNumSamples()));
+}
+
+inline double diffRms (const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b)
+{
+    double sum = 0.0;
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < a.getNumSamples(); ++i)
+        {
+            const double d = (double) a.getSample (ch, i) - b.getSample (ch, i);
+            sum += d * d;
+        }
+    return std::sqrt (sum / (2.0 * a.getNumSamples()));
+}
+
+inline void collectControls (juce::Component& c, juce::StringArray& ids, juce::StringArray& focusable)
+{
+    if (c.getComponentID().isNotEmpty())
+        ids.addIfNotAlreadyThere (c.getComponentID());
+
+    if (c.getWantsKeyboardFocus() || c.getMouseClickGrabsKeyboardFocus())
+        if (dynamic_cast<juce::MidiKeyboardComponent*> (&c) == nullptr || c.getWantsKeyboardFocus())
+            focusable.add (juce::String (typeid (c).name()) + " '" + c.getComponentID() + c.getName() + "'");
+
+    for (auto* child : c.getChildren())
+        collectControls (*child, ids, focusable);
+}
+
+inline int run (ImPoorProcessor& proc)
+{
+    int failures = 0;
+    std::vector<juce::String> noEffect, silent, noControl;
+
+    // ---- Every parameter changes the sound --------------------------------------
+    for (auto* p : proc.getParameters())
+    {
+        auto* param = dynamic_cast<juce::RangedAudioParameter*> (p);
+        if (param == nullptr)
+            continue;
+
+        const auto id = param->getParameterID();
+        const auto ctx = contextFor (id);
+
+        std::vector<float> positions { 0.0f, 0.5f, 1.0f };
+        if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (param))
+        {
+            positions.clear();
+            for (int k = 0; k < choice->choices.size(); ++k)
+                positions.push_back (choice->convertTo0to1 ((float) k));
+        }
+
+        std::vector<juce::AudioBuffer<float>> results (positions.size());
+        for (size_t k = 0; k < positions.size(); ++k)
+        {
+            proc.presets.loadFactoryPreset (0);
+            for (const auto& [sid, value] : ctx.settings)
+                if (auto* sp = proc.apvts.getParameter (sid))
+                    sp->setValueNotifyingHost (sp->convertTo0to1 (value));
+            param->setValueNotifyingHost (positions[k]);
+            render (proc, ctx, results[k]);
+        }
+
+        double level = 0.0, change = 0.0;
+        for (size_t a = 0; a < results.size(); ++a)
+        {
+            level = juce::jmax (level, rms (results[a]));
+            if (a > 0)
+                change = juce::jmax (change, diffRms (results[0], results[a]));
+        }
+
+        // Menus: list individual options that sound identical to the first option.
+        if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (param))
+            for (size_t a = 1; a < results.size(); ++a)
+                if (juce::Decibels::gainToDecibels (diffRms (results[0], results[a]) / juce::jmax (level, 1.0e-12), -200.0) < -60.0)
+                    std::printf ("  info: %s option '%s' sounds the same as '%s'\n", id.toRawUTF8(),
+                                 choice->choices[(int) a].toRawUTF8(), choice->choices[0].toRawUTF8());
+
+        const double changeDb = juce::Decibels::gainToDecibels (change / juce::jmax (level, 1.0e-12), -200.0);
+        if (level < 1.0e-5)        silent.push_back (id);
+        else if (changeDb < -60.0) noEffect.push_back (id + " (" + juce::String (changeDb, 1) + " dB)");
+    }
+
+    // ---- Every parameter has a control; no control takes keyboard focus -----------
+    juce::StringArray ids, focusable;
+    {
+        std::unique_ptr<juce::AudioProcessorEditor> editor (proc.createEditor());
+        collectControls (*editor, ids, focusable);
+    }
+    for (auto* p : proc.getParameters())
+        if (auto* param = dynamic_cast<juce::RangedAudioParameter*> (p))
+            if (! ids.contains (param->getParameterID()))
+                noControl.push_back (param->getParameterID());
+
+    std::printf ("Parameters tested: %d\n", proc.getParameters().size());
+    auto report = [&failures] (const char* title, const auto& list)
+    {
+        std::printf ("%s: %d\n", title, (int) list.size());
+        for (const auto& s : list)
+            std::printf ("    %s\n", juce::String (s).toRawUTF8());
+        failures += (int) list.size();
+    };
+    report ("No audible effect", noEffect);
+    report ("Silent test patch", silent);
+    report ("No control in the editor", noControl);
+    report ("Controls that take keyboard focus", focusable);
+    return failures;
+}
+}
