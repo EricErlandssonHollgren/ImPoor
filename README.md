@@ -3,6 +3,8 @@
 A free wavetable synthesizer for Windows, as a VST3 plugin and a standalone app, built with
 [JUCE](https://juce.com). Lots of knobs, lots of sounds, and drag-and-drop modulation.
 
+For all people who are like me and dont want to spend 1000000$ on VSTs
+
 ![ImPoor oscillator page](docs/screenshot-osc.png)
 
 ## Download
